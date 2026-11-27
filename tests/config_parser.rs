@@ -1,6 +1,7 @@
 use dbdm::config_parser::{Link, read_config};
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
@@ -21,7 +22,7 @@ fn parse_valid_config_file_to_config() {
         notes_dir.display(),
         db_dir.display()
     );
-    fs::write(&config_path, config_contents).expect("write config");
+    fs::write(&config_path, &config_contents).expect("write config");
 
     let config = read_config(&config_path).expect("read config");
 
@@ -51,12 +52,15 @@ fn parsing_config_with_invalid_kind() {
 
     let config_path = root_dir.join("dbdm.conf");
     let config_contents = format!("lonk = {} {}\n", db_dir.display(), notes_dir.display());
-    fs::write(&config_path, config_contents).expect("write config");
+    fs::write(&config_path, &config_contents).expect("write config");
 
     let err = read_config(&config_path).expect_err("read config");
     assert_eq!(
         err,
-        "Invalid path syntax on line 0. The supported syntax is '<kind> = <from> <to>'"
+        format!(
+            "Line 1: Unknown entry 'lonk'. Use 'link' or 'copy'.\n  {}",
+            config_contents.trim_end()
+        )
     )
 }
 
@@ -79,12 +83,15 @@ fn parsing_config_with_more_than_2_arguments() {
         notes_dir.display(),
         extra_dir.display()
     );
-    fs::write(&config_path, config_contents).expect("write config");
+    fs::write(&config_path, &config_contents).expect("write config");
 
     let err = read_config(&config_path).expect_err("read config");
     assert_eq!(
         err,
-        "Invalid number of values on line 0. The supported syntax is '<kind> = <from> <to>'. Found 3 args"
+        format!(
+            "Line 1: Expected two paths (<from> <to>), found 3.\n  {}",
+            config_contents.trim_end()
+        )
     );
 }
 
@@ -100,13 +107,110 @@ fn parsing_config_with_less_than_2_arguments() {
 
     let config_path = root_dir.join("dbdm.conf");
     let config_contents = format!("link = {}\n", db_dir.display(),);
-    fs::write(&config_path, config_contents).expect("write config");
+    fs::write(&config_path, &config_contents).expect("write config");
 
     let err = read_config(&config_path).expect_err("read config");
     assert_eq!(
         err,
-        "Invalid number of values on line 0. The supported syntax is '<kind> = <from> <to>'. Found 1 args"
+        format!(
+            "Line 1: Expected two paths (<from> <to>), found 1.\n  {}",
+            config_contents.trim_end()
+        )
     );
+}
+
+#[test]
+fn error_shows_second_line_in_full_including_whitespace() {
+    let tmp = tempdir().expect("tempdir");
+    let config_path = tmp.path().join("dbdm.conf");
+    let line = "  link = only-one-path   ";
+    fs::write(&config_path, format!("\n{}\n", line)).expect("write config");
+
+    assert_eq!(
+        read_config(&config_path).unwrap_err(),
+        format!(
+            "Line 2: Expected two paths (<from> <to>), found 1.\n  {}",
+            line
+        )
+    );
+}
+
+#[test]
+fn errors_explain_missing_syntax_and_paths() {
+    let tmp = tempdir().expect("tempdir");
+    let config_path = tmp.path().join("dbdm.conf");
+    let source = tmp.path().join("source");
+    let target = tmp.path().join("target");
+    fs::write(&source, "contents").expect("write source");
+
+    let cases = [
+        ("link from to".to_string(), "Missing '='.".to_string()),
+        (
+            "copy =  ".to_string(),
+            "Expected two paths (<from> <to>), found 0.".to_string(),
+        ),
+        (
+            format!("link = !unknown {}", target.display()),
+            "Unknown keyword".to_string(),
+        ),
+        (
+            format!(
+                "link = {} {}",
+                tmp.path().join("missing").display(),
+                target.display()
+            ),
+            "Source does not exist".to_string(),
+        ),
+        (
+            format!("copy = {} {}", tmp.path().display(), target.display()),
+            "Copy source must be a file".to_string(),
+        ),
+        (
+            format!(
+                "copy = {} {}/missing/",
+                source.display(),
+                tmp.path().display()
+            ),
+            "Destination directory does not exist".to_string(),
+        ),
+        (
+            format!(
+                "link = {} {}/missing/target",
+                source.display(),
+                tmp.path().display()
+            ),
+            "Parent directory does not exist".to_string(),
+        ),
+    ];
+
+    for (line, explanation) in cases {
+        fs::write(&config_path, format!("{}\n", line)).expect("write config");
+        let err = read_config(&config_path).unwrap_err();
+        assert!(
+            err.starts_with(&format!("Line 1: {}", explanation)),
+            "{err}"
+        );
+        assert!(err.ends_with(&format!("\n  {}", line)), "{err}");
+    }
+}
+
+#[test]
+fn check_prints_config_error_with_full_line() {
+    let tmp = tempdir().expect("tempdir");
+    let line = " copy = !missing /destination  ";
+    fs::write(tmp.path().join("dbdm.conf"), format!("\n{}\n", line)).expect("write config");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dbdm"))
+        .arg("check")
+        .current_dir(tmp.path())
+        .output()
+        .expect("run dbdm");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 output");
+    assert!(
+        stdout.contains(&format!("Line 2: Unknown keyword in '!missing'.")),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&format!("\n  {}\n", line)), "{stdout}");
 }
 
 #[test]

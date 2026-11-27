@@ -23,61 +23,54 @@ pub struct Link {
 #[derive(Debug)]
 pub struct Config {
     pub links: Vec<Link>,
+    pub copies: Vec<Link>,
 }
 
 pub fn read_config(path: &PathBuf) -> Result<Config, String> {
-    let content = match fs::read_to_string(path) {
-        Ok(res) => res,
-        Err(err) => {
-            return Err(err.to_string());
-        }
-    };
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("Cannot read config file {}: {}", path.display(), err))?;
 
     let mut links: Vec<Link> = Vec::new();
+    let mut copies = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         if line.is_empty() {
             continue;
         };
 
-        let link: Link = match parse_line(line, idx) {
-            Ok(res) => res,
-            Err(err) => return Err(err),
-        };
-        links.push(link);
+        let link =
+            parse_line(line).map_err(|err| format!("Line {}: {}\n  {}", idx + 1, err, line))?;
+        if line.split_once('=').unwrap().0.trim() == "copy" {
+            copies.push(link);
+        } else {
+            links.push(link);
+        }
     }
 
-    return Ok(Config { links: links });
+    Ok(Config { links, copies })
 }
 
-fn parse_line(line: &str, idx: usize) -> Result<Link, String> {
+fn parse_line(line: &str) -> Result<Link, String> {
     // Read split out the line
     let (text_kind, mut text_params) = match line.split_once('=') {
         Some((a, b)) => (a, b),
-        None => return Err(format!("Invalid syntax on line {}", idx)),
+        None => {
+            return Err("Missing '='. Use 'link = <from> <to>' or 'copy = <from> <to>'.".into());
+        }
     };
     text_params = text_params.trim();
 
-    // Before applying regex, check if there is a need to match
-    if text_params.is_empty() {
+    if !matches!(text_kind.trim(), "link" | "copy") {
         return Err(format!(
-            "Invalid number of values on line {}. The supported syntax is '<kind> = <from> <to>'. Found 0 args",
-            idx
+            "Unknown entry '{}'. Use 'link' or 'copy'.",
+            text_kind.trim()
         ));
     }
 
-    // Verify its only two arguments
     let arg_count = text_params.split_whitespace().count();
     if arg_count != 2 {
         return Err(format!(
-            "Invalid number of values on line {}. The supported syntax is '<kind> = <from> <to>'. Found {} args",
-            idx, arg_count
-        ));
-    }
-
-    if text_kind.trim() != "link" {
-        return Err(format!(
-            "Invalid path syntax on line {}. The supported syntax is '<kind> = <from> <to>'",
-            idx
+            "Expected two paths (<from> <to>), found {}.",
+            arg_count
         ));
     }
 
@@ -85,21 +78,25 @@ fn parse_line(line: &str, idx: usize) -> Result<Link, String> {
         let from = caps.name("from").unwrap().as_str();
         let to = caps.name("to").unwrap().as_str();
 
-        let from = expand_keywords(from).map_err(|err| format!("{} on line {}", err, idx))?;
-        let to = expand_keywords(to).map_err(|err| format!("{} on line {}", err, idx))?;
+        let from = expand_keywords(from)?;
+        let to = expand_keywords(to)?;
 
         let from_path = PathBuf::from(&from);
         let to_path = PathBuf::from(&to);
 
-        if !from_path.exists() {
+        let from_meta = std::fs::metadata(&from_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                format!("Source does not exist: {}", from_path.display())
+            } else {
+                format!("Cannot read source {}: {}", from_path.display(), err)
+            }
+        })?;
+        if text_kind.trim() == "copy" && !from_meta.is_file() {
             return Err(format!(
-                "<from> path specified at line {} doest contain any object",
-                idx
+                "Copy source must be a file: {}",
+                from_path.display()
             ));
         }
-
-        let from_meta = std::fs::metadata(&from_path)
-            .map_err(|err| format!("Failed to read <from> metadata on line {}: {}", idx, err))?;
         let to_meta = std::fs::symlink_metadata(&to_path).ok();
         let to_ends_with_slash = to.ends_with('/');
 
@@ -107,8 +104,8 @@ fn parse_line(line: &str, idx: usize) -> Result<Link, String> {
             if let Some(ref meta) = to_meta {
                 if meta.is_file() {
                     return Err(format!(
-                        "Invalid destination on line {}: <to> is a file for directory source",
-                        idx
+                        "Destination {} is a file, but the source is a directory.",
+                        to_path.display()
                     ));
                 }
             }
@@ -117,8 +114,7 @@ fn parse_line(line: &str, idx: usize) -> Result<Link, String> {
         if from_meta.is_file() {
             if to_meta.is_none() && to_ends_with_slash {
                 return Err(format!(
-                    "Destination directory does not exist on line {}: {}",
-                    idx,
+                    "Destination directory does not exist: {}",
                     to_path.display()
                 ));
             }
@@ -133,7 +129,10 @@ fn parse_line(line: &str, idx: usize) -> Result<Link, String> {
                     ));
                 }
             } else {
-                return Err(format!("Path has no parent: {}", to_path.display()));
+                return Err(format!(
+                    "Destination has no parent directory: {}",
+                    to_path.display()
+                ));
             }
         }
 
@@ -143,11 +142,7 @@ fn parse_line(line: &str, idx: usize) -> Result<Link, String> {
         });
     }
 
-    // TODO: Not sure if I am missing a case in which the state can occur here
-    Err(format!(
-        "Unknown error encountered while parsing line {}",
-        idx,
-    ))
+    Err("Expected two paths separated by a space or tab.".into())
 }
 
 fn expand_keywords(line: &str) -> Result<String, String> {
@@ -156,7 +151,10 @@ fn expand_keywords(line: &str) -> Result<String, String> {
         && !line.contains("!home")
         && !line.contains("!xdg_conf")
     {
-        return Err(format!("Invalid keyword in {}", line));
+        return Err(format!(
+            "Unknown keyword in '{}'. Use !here, !home, or !xdg_conf.",
+            line
+        ));
     }
 
     let mut expanded = line.to_string();

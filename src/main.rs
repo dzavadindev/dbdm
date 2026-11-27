@@ -1,7 +1,7 @@
 use crate::config_parser::Config;
 use dbdm::{
-    backup_and_replace, canonicalize_or_fallback, replace_link, resolve_link_destination,
-    resolve_symlink_target,
+    backup_and_replace, canonicalize_or_fallback, copy_matches, replace_copy, replace_link,
+    resolve_link_destination, resolve_symlink_target,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ fn main() {
     let mut pwd = match std::env::current_dir() {
         Ok(path) => path,
         Err(err) => {
-            app_println!(&mode, "Could not parse the {}", err.to_string());
+            app_println!(&mode, "Cannot find the current directory: {}", err);
             return;
         }
     };
@@ -62,7 +62,7 @@ fn main() {
         path_str.pop();
         app_println!(
             &mode,
-            "dbdm.conf doesn exist in {}",
+            "Cannot find dbdm.conf in {}",
             path_str.to_str().expect("Can't parse dir path")
         );
         return;
@@ -91,7 +91,12 @@ fn main() {
 //
 // @param config: &Config - the parsed config state
 fn check(config: &Config, mode: &RunMode) {
-    for link in &config.links {
+    for (link, is_copy) in config
+        .links
+        .iter()
+        .map(|link| (link, false))
+        .chain(config.copies.iter().map(|copy| (copy, true)))
+    {
         let from_full = std::fs::canonicalize(&link.from).unwrap_or_else(|_| link.from.clone());
 
         let resolved_to = match resolve_link_destination(&link.from, &link.to) {
@@ -99,12 +104,16 @@ fn check(config: &Config, mode: &RunMode) {
             Err(_) => link.to.clone(),
         };
 
-        let is_match = match std::fs::read_link(&resolved_to) {
-            Ok(target) => {
-                let target_full = std::fs::canonicalize(&target).unwrap_or(target);
-                target_full == from_full
+        let is_match = if is_copy {
+            copy_matches(&link.from, &resolved_to).unwrap_or(false)
+        } else {
+            match std::fs::read_link(&resolved_to) {
+                Ok(target) => {
+                    let target_full = std::fs::canonicalize(&target).unwrap_or(target);
+                    target_full == from_full
+                }
+                Err(_) => false,
             }
-            Err(_) => false,
         };
 
         if is_match {
@@ -138,6 +147,7 @@ enum SyncAction {
 struct PlanItem {
     from: PathBuf,
     to: PathBuf,
+    is_copy: bool,
     action: SyncAction,
     reason: Option<String>,
 }
@@ -156,13 +166,19 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
     // To have a quicker lookup for which plan items require care
     let mut pending_indices: Vec<usize> = Vec::new();
 
-    for link in &config.links {
+    for (link, is_copy) in config
+        .links
+        .iter()
+        .map(|link| (link, false))
+        .chain(config.copies.iter().map(|copy| (copy, true)))
+    {
         let from = link.from.clone();
         let to = link.to.clone();
         let resolved_to = match resolve_link_destination(&from, &to) {
             Ok(path) => path,
             Err(err) => {
                 plan.push(PlanItem {
+                    is_copy,
                     from,
                     to,
                     action: SyncAction::Skip,
@@ -175,7 +191,17 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
         // Check if the path is valid and we have permission to modify it
         match std::fs::symlink_metadata(&resolved_to) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_copy && copy_matches(&from, &resolved_to).unwrap_or(false) {
+                    plan.push(PlanItem {
+                        from,
+                        to: resolved_to,
+                        is_copy,
+                        action: SyncAction::Ignore,
+                        reason: None,
+                    });
+                    continue;
+                }
+                if !is_copy && meta.file_type().is_symlink() {
                     // Try grab the file the link points to
                     let target =
                         std::fs::read_link(&resolved_to).unwrap_or_else(|_| resolved_to.clone());
@@ -187,6 +213,7 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
                     // Update the plan with an IGNORE
                     if target_full == from_full {
                         plan.push(PlanItem {
+                            is_copy,
                             from,
                             to: resolved_to,
                             action: SyncAction::Ignore,
@@ -197,7 +224,7 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
                 }
 
                 let is_empty = is_empty_path(&resolved_to, &meta).unwrap_or(false);
-                let is_conflict = !is_empty;
+                let is_conflict = is_copy || !is_empty;
 
                 // Account for the flag
                 let action = if force || !is_conflict {
@@ -209,6 +236,7 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
                 // Add to pending for later decision
                 let idx = plan.len();
                 plan.push(PlanItem {
+                    is_copy,
                     from,
                     to: resolved_to,
                     action,
@@ -221,25 +249,38 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
             }
 
             // Missing target: safe to replace without prompt
-            Err(_) => {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 plan.push(PlanItem {
+                    is_copy,
                     from,
                     to: resolved_to,
                     action: SyncAction::Replace,
                     reason: None,
                 });
             }
+            Err(err) => plan.push(PlanItem {
+                from,
+                to: resolved_to,
+                is_copy,
+                action: SyncAction::Skip,
+                reason: Some(err.to_string()),
+            }),
         }
     }
 
     for &idx in pending_indices.iter() {
         let item = &plan[idx];
         app_println!(mode, "\nConflict at: {}", item.to.display());
-        if let Err(err) = print_preview(mode, &item.to) {
+        let preview = if item.is_copy {
+            print_copy_diff(mode, &item.from, &item.to)
+        } else {
+            print_preview(mode, &item.to)
+        };
+        if let Err(err) = preview {
             app_println!(mode, "Preview error: {}", err);
         }
 
-        let action = prompt_action(mode);
+        let action = prompt_action(mode, item.is_copy);
         plan[idx].action = action;
     }
 
@@ -260,7 +301,12 @@ fn sync(config: &Config, mode: &RunMode, force: bool) {
                 executed.push(item);
             }
             SyncAction::Replace => {
-                if let Err(err) = replace_link(&item.from, &item.to) {
+                let result = if item.is_copy {
+                    replace_copy(&item.from, &item.to)
+                } else {
+                    replace_link(&item.from, &item.to)
+                };
+                if let Err(err) = result {
                     errors.push(format!("{}: {}", item.to.display(), err));
                     item.action = SyncAction::Skip;
                     item.reason = Some("replace failed".to_string());
@@ -395,23 +441,27 @@ fn print_file_preview(mode: &RunMode, path: &Path) -> std::io::Result<()> {
 // Helper to get user choice on how to resolve a conflict
 //
 // @return SyncAction - the chosen action
-fn prompt_action(mode: &RunMode) -> SyncAction {
+fn prompt_action(mode: &RunMode, is_copy: bool) -> SyncAction {
     loop {
-        app_print!(mode, "Action [r]eplace, [b]ackup, [s]kip: ");
+        if is_copy {
+            app_print!(mode, "Action [r]eplace, [s]kip: ");
+        } else {
+            app_print!(mode, "Action [r]eplace, [b]ackup, [s]kip: ");
+        }
         let mut stdout = std::io::stdout();
         let _ = std::io::Write::flush(&mut stdout);
 
         let mut input = String::new();
-        if std::io::stdin().read_line(&mut input).is_err() {
-            continue;
+        if !matches!(std::io::stdin().read_line(&mut input), Ok(n) if n > 0) {
+            return SyncAction::Skip;
         }
 
         let choice = input.trim().to_lowercase();
         match choice.as_str() {
             "r" | "replace" => return SyncAction::Replace,
-            "b" | "backup" => return SyncAction::BackupReplace,
+            "b" | "backup" if !is_copy => return SyncAction::BackupReplace,
             "s" | "skip" => return SyncAction::Skip,
-            _ => app_println!(mode, "Invalid choice. Use r, b, or s."),
+            _ => app_println!(mode, "Invalid choice."),
         }
     }
 }
@@ -510,10 +560,55 @@ fn help(mode: &RunMode) {
     app_println!(mode, "\nUsage:");
     app_println!(mode, "  dbdm <command> [--force]");
     app_println!(mode, "\nCommands:");
-    app_println!(mode, "  check   Validate config and planned links");
-    app_println!(mode, "  sync    Apply config links to the filesystem");
+    app_println!(mode, "  check   Validate config links and copies");
+    app_println!(
+        mode,
+        "  sync    Apply config links and copies to the filesystem"
+    );
     app_println!(mode, "  help    Show this help message");
     app_println!(mode, "\nConfig:");
     app_println!(mode, "  Looks for dbdm.conf in the current directory.");
-    app_println!(mode, "  Each line: 'link = <from> <to>'");
+    app_println!(
+        mode,
+        "  Each line: 'link = <from> <to>' or 'copy = <from> <to>'"
+    );
+}
+
+// diff exits with 1 for differences, which is a successful preview.
+fn print_copy_diff(mode: &RunMode, from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(to)?;
+    if meta.file_type().is_symlink() {
+        print_preview(mode, to)?;
+    }
+    if !std::fs::metadata(to)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+    {
+        app_println!(
+            mode,
+            "Cannot diff source file against a directory, broken symlink, or special file."
+        );
+        return Ok(());
+    }
+    app_println!(mode, "Diff: source (-), target (+)");
+    let output = std::process::Command::new("diff")
+        .arg("-u")
+        .arg("--")
+        .arg(from)
+        .arg(to)
+        .output()?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    if output.stdout.is_empty() {
+        app_println!(
+            mode,
+            "Contents are identical (target is not an independent copy)."
+        );
+    } else {
+        app_print!(mode, "{}", String::from_utf8_lossy(&output.stdout));
+    }
+    Ok(())
 }

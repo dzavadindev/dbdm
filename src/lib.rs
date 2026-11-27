@@ -1,6 +1,62 @@
 use std::path::{Path, PathBuf};
 pub mod config_parser;
 
+/// Compare a copy with its source. A symlink is not an independent copy.
+pub fn copy_matches(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if !std::fs::symlink_metadata(to)?.is_file() {
+        return Ok(false);
+    }
+    Ok(std::fs::read(from)? == std::fs::read(to)?)
+}
+
+/// Stage the copy beside the destination, then rename it into place. This avoids
+/// following destination symlinks or destroying the old file if copying fails.
+/// `to` is already resolved and must not be resolved a second time.
+pub fn replace_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut source = fs::File::open(from)?;
+    let metadata = source.metadata()?;
+    let destination_is_symlink = fs::symlink_metadata(to)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    if !metadata.is_file()
+        || (!destination_is_symlink
+            && canonicalize_or_fallback(from) == canonicalize_or_fallback(to))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "copy requires a regular source and a distinct destination",
+        ));
+    }
+    let parent = to.parent().unwrap_or_else(|| Path::new("."));
+    let mut counter = 0;
+    let (temporary, mut output) = loop {
+        let path = parent.join(format!(".dbdm-copy-{}-{}", std::process::id(), counter));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => break (path, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => counter += 1,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| {
+        io::copy(&mut source, &mut output)?;
+        output.set_permissions(metadata.permissions())?;
+        fs::rename(&temporary, to)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 // Helper to make an absolute path out of a Path
 //
 // @param path: &Path - the path to canonicalize
